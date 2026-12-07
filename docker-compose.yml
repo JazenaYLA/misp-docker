@@ -1,8 +1,18 @@
+# Referenced by both misp-core (the real service) and misp-core-init (which
+# fixes their ownership before misp-core starts - see init.sh) so the list
+# is never duplicated between the two.
+x-misp-core-volumes: &misp-core-volumes
+  - "./configs/:/var/www/MISP/app/Config/:Z"
+  - "./logs/:/var/www/MISP/app/tmp/logs/:Z"
+  - "./files/:/var/www/MISP/app/files/:Z"
+  - "./gnupg/:/var/www/MISP/.gnupg/:Z"
+  - "misp_guard_ca:/usr/local/share/ca-certificates/misp_guard:Z"
+
 services:
   # This is capable to relay via gmail, Amazon SES, or generic relays
   # See: https://gitlab.com/egos-tech/smtp
   mail:
-    image: ${REGISTRY_MIRROR_URL:-}ghcr.io/egos-tech/smtp:1.1.3
+    image: ${REGISTRY_MIRROR_URL:-}ghcr.io/egos-tech/smtp:2.0.12
     restart: always
     environment:
       # For use with Amazon SES relay
@@ -19,14 +29,14 @@ services:
       - "TZ=${TZ:-UTC}"
 
   redis:
-    image: ${REGISTRY_MIRROR_URL:-}valkey/valkey:7.2
+    image: ${REGISTRY_MIRROR_URL:-}ghcr.io/valkey-io/valkey:7.2
     restart: always
     command: |
       sh -c '
         if [ "$${DISABLE_REDIS_SNAPSHOT}" = "true" ] ; then
-            redis_snapshot="--save \"\""
+          redis_snapshot="--save \"\""
         else
-            redis_snapshot=""
+          redis_snapshot=""
         fi
         if [ "$${ENABLE_REDIS_EMPTY_PASSWORD:-false}" = "true" ]; then
           exec valkey-server $${redis_snapshot}
@@ -58,7 +68,7 @@ services:
 
   db:
     # We use MariaDB because it supports ARM and has the expected collations
-    image: ${REGISTRY_MIRROR_URL:-}mariadb:10.11
+    image: ${REGISTRY_MIRROR_URL:-}ghcr.io/mariadb/mariadb:10.11
     restart: always
     environment:
       - "MYSQL_USER=${MYSQL_USER:-misp}"
@@ -87,21 +97,31 @@ services:
       start_period: 30s
       start_interval: 5s
 
+  # Fixes ownership of misp-core's bind-mounted host directories (they
+  # otherwise land with whatever ownership the host user's umask gave
+  # them) before misp-core itself starts - misp-core runs as a fixed
+  # non-root user (33:0) and can no longer chown these itself on first
+  # start. Reuses the misp-core image purely as "a Linux userland with
+  # chown available", not for anything misp-core-specific - see init.sh.
+  misp-core-init:
+    image: ${REGISTRY_MIRROR_URL:-}ghcr.io/misp/misp-docker/misp-core:${CORE_RUNNING_TAG:-latest}
+    entrypoint: ["/init.sh"]
+    user: "0:0"
+    restart: "no"
+    volumes: *misp-core-volumes
+
   misp-core:
     image: ${REGISTRY_MIRROR_URL:-}ghcr.io/misp/misp-docker/misp-core:${CORE_RUNNING_TAG:-latest}
     restart: always
-    cap_add:
-      - AUDIT_WRITE
     build:
       context: core/.
       args:
         - CORE_TAG=${CORE_TAG:?Missing or outdated .env file, see README.md for instructions}
         - CORE_COMMIT=${CORE_COMMIT}
-        - CORE_FLAVOR=${CORE_FLAVOR:-standard}
         - PHP_API_VERSION=${PHP_API_VERSION:-20240924}
         - PHP_PACKAGE_VERSION=${PHP_PACKAGE_VERSION:-8.4}
-        - PYPI_SETUPTOOLS_VERSION=${PYPI_SETUPTOOLS_VERSION:-==80.3.1}
-        - PYPI_SUPERVISOR_VERSION=${PYPI_SUPERVISOR_VERSION:-==4.2.5}
+        - PYPI_SETUPTOOLS_VERSION=${PYPI_SETUPTOOLS_VERSION:-==84.0.0}
+        - PYPI_SUPERVISOR_VERSION=${PYPI_SUPERVISOR_VERSION:-==4.3.0}
         - PYPI_JSONSCHEMA_VERSION=${PYPI_JSONSCHEMA_VERSION}
         - PYPI_LIEF_VERSION=${PYPI_LIEF_VERSION}
         - PYPI_MISP_STIX_VERSION=${PYPI_MISP_STIX_VERSION}
@@ -119,37 +139,36 @@ services:
         condition: service_healthy
       misp-modules:
         condition: service_healthy
+      misp-core-init:
+        condition: service_completed_successfully
     healthcheck:
-      test: curl -ks ${BASE_URL:-https://localhost}/users/heartbeat > /dev/null || exit 1
+      test: bash -c 'echo > /dev/tcp/127.0.0.1/9002' || exit 1
       interval: 2s
       timeout: 1s
       retries: 3
-      start_period: 30s
-      start_interval: 30s
-    ports:
-      - "${CORE_HTTP_PORT:-80}:80"
-      - "${CORE_HTTPS_PORT:-443}:443"
-    volumes:
-      - "./configs/:/var/www/MISP/app/Config/:Z"
-      - "./logs/:/var/www/MISP/app/tmp/logs/:Z"
-      - "./files/:/var/www/MISP/app/files/:Z"
-      - "./ssl/:/etc/nginx/certs/:Z"
-      - "./gnupg/:/var/www/MISP/.gnupg/:Z"
-      - "misp_guard_ca:/usr/local/share/ca-certificates/misp_guard:Z"
+      start_period: 60s
+      start_interval: 5s
+    expose:
+      - 9002
+    # Ownership of these bind mounts is fixed automatically by the
+    # misp-core-init service above (see init.sh) - no manual step needed.
+    volumes: *misp-core-volumes
+    cap_add:
+      - AUDIT_WRITE
     # customize by replacing ${CUSTOM_PATH} with a path containing 'files/customize_misp.sh'
     # - "${CUSTOM_PATH}/:/custom/:Z"
     # mount custom ca root certificates
     # - "./rootca.pem:/usr/local/share/ca-certificates/rootca.crt:Z"
     environment:
-      - "BASE_URL=${BASE_URL}"
+      - "BASE_URL=${BASE_URL:?The BASE_URL variable is now mandatory because the SSL logic is changed, see README.md for instructions.}"
       - "CRON_USER_ID=${CRON_USER_ID}"
       - "CRON_PULLALL=${CRON_PULLALL}"
       - "CRON_PUSHALL=${CRON_PUSHALL}"
       - "FETCH_FEED_INTERVAL=${FETCH_FEED_INTERVAL}"
       - "CACHE_FEED_INTERVAL=${CACHE_FEED_INTERVAL}"
       - "DISABLE_IPV6=${DISABLE_IPV6}"
-      - "DISABLE_SSL_REDIRECT=${DISABLE_SSL_REDIRECT}"
       - "ENABLE_DB_SETTINGS=${ENABLE_DB_SETTINGS}"
+      - "AUTH_ENFORCED=${AUTH_ENFORCED}"
       - "ENABLE_BACKGROUND_UPDATES=${ENABLE_BACKGROUND_UPDATES}"
       - "ENCRYPTION_KEY=${ENCRYPTION_KEY}"
       - "SALT=${SALT}"
@@ -237,6 +256,7 @@ services:
       - "AAD_REDIRECT_URI=${AAD_REDIRECT_URI}"
       - "AAD_PROVIDER=${AAD_PROVIDER}"
       - "AAD_PROVIDER_USER=${AAD_PROVIDER_USER}"
+      - "AAD_AUTH_PROPERTY_NAME=${AAD_AUTH_PROPERTY_NAME:-userPrincipalName}"
       - "AAD_MISP_USER=${AAD_MISP_USER}"
       - "AAD_MISP_ORGADMIN=${AAD_MISP_ORGADMIN}"
       - "AAD_MISP_SITEADMIN=${AAD_MISP_SITEADMIN}"
@@ -252,10 +272,6 @@ services:
       - "CUSTOM_AUTH_DISABLE_LOGOUT=${CUSTOM_AUTH_DISABLE_LOGOUT}"
       - "CUSTOM_AUTH_CUSTOM_PASSWORD_RESET=${CUSTOM_AUTH_CUSTOM_PASSWORD_RESET}"
       - "CUSTOM_AUTH_CUSTOM_LOGOUT=${CUSTOM_AUTH_CUSTOM_LOGOUT}"
-      # nginx settings
-      - "NGINX_X_FORWARDED_FOR=${NGINX_X_FORWARDED_FOR}"
-      - "NGINX_SET_REAL_IP_FROM=${NGINX_SET_REAL_IP_FROM}"
-      - "NGINX_CLIENT_MAX_BODY_SIZE=${NGINX_CLIENT_MAX_BODY_SIZE:-50M}"
       # proxy settings
       - "PROXY_ENABLE=${PROXY_ENABLE}"
       - "PROXY_HOST=${PROXY_HOST}"
@@ -265,6 +281,7 @@ services:
       - "PROXY_PASSWORD=${PROXY_PASSWORD}"
       # s3 settings
       - "S3_BUCKET=${S3_BUCKET}"
+      - "S3_REGION=${S3_REGION}"
       - "S3_ENDPOINT=${S3_ENDPOINT}"
       - "S3_ACCESS_KEY=${S3_ACCESS_KEY}"
       - "S3_SECRET_KEY=${S3_SECRET_KEY}"
@@ -272,9 +289,9 @@ services:
       - "STUNNEL=${STUNNEL}"
       - "STUNNEL_CONFIG=${STUNNEL_CONFIG}"
       # supervisor settings
-      - "SUPERVISOR_HOST=${SUPERVISOR_HOST}"
-      - "SUPERVISOR_USERNAME=${SUPERVISOR_USERNAME}"
-      - "SUPERVISOR_PASSWORD=${SUPERVISOR_PASSWORD}"
+      - "SUPERVISOR_HOST=${SUPERVISOR_HOST:-127.0.0.1}"
+      - "SUPERVISOR_USERNAME=${SUPERVISOR_USERNAME:-supervisor}"
+      - "SUPERVISOR_PASSWORD=${SUPERVISOR_PASSWORD:-supervisor}"
       # sync server settings (see https://www.misp-project.org/openapi/#tag/Servers for more options)
       - "SYNCSERVERS=${SYNCSERVERS}"
       - |
@@ -308,12 +325,9 @@ services:
       # SMTP setting
       - "SMTP_FQDN=${SMTP_FQDN}"
       - "SMTP_PORT=${SMTP_PORT:-25}"
-      # NGINX settings
-      - "FASTCGI_READ_TIMEOUT=${FASTCGI_READ_TIMEOUT:-300s}"
-      - "FASTCGI_SEND_TIMEOUT=${FASTCGI_SEND_TIMEOUT:-300s}"
-      - "FASTCGI_CONNECT_TIMEOUT=${FASTCGI_CONNECT_TIMEOUT:-300s}"
-      - "FASTCGI_STATUS_LISTEN=${FASTCGI_STATUS_LISTEN}"
       # PHP settings
+      - "FASTCGI_LISTEN_STATUS=${FASTCGI_LISTEN_STATUS:-misp-core:9003}"
+      - "PHP_LISTEN_FPM=${PHP_LISTEN_FPM:-true}"
       - "PHP_MEMORY_LIMIT=${PHP_MEMORY_LIMIT:-2048M}"
       - "PHP_MAX_EXECUTION_TIME=${PHP_MAX_EXECUTION_TIME:-300}"
       - "PHP_UPLOAD_MAX_FILESIZE=${PHP_UPLOAD_MAX_FILESIZE:-50M}"
@@ -331,15 +345,54 @@ services:
       - "PHP_SESSION_DEFAULTS=${PHP_SESSION_DEFAULTS:-php}"
       - "PHP_SESSION_AUTO_REGENERATE=${PHP_SESSION_AUTO_REGENERATE:-false}"
       - "PHP_SESSION_CHECK_AGENT=${PHP_SESSION_CHECK_AGENT:-false}"
-      - "PHP_SESSION_COOKIE_SECURE=${PHP_SESSION_COOKIE_SECURE:-true}"
       - "PHP_SESSION_COOKIE_DOMAIN=${PHP_SESSION_COOKIE_DOMAIN}"
       - "PHP_SESSION_COOKIE_SAMESITE=${PHP_SESSION_COOKIE_SAMESITE:-Lax}"
-      # security settings
-      - "HSTS_MAX_AGE=${HSTS_MAX_AGE}"
-      - "X_FRAME_OPTIONS=${X_FRAME_OPTIONS}"
-      - "CONTENT_SECURITY_POLICY=${CONTENT_SECURITY_POLICY}"
       # compose profiles
       - "COMPOSE_PROFILES=${COMPOSE_PROFILES}"
+
+  misp-nginx:
+    image: ${REGISTRY_MIRROR_URL:-}ghcr.io/misp/misp-docker/misp-nginx:${CORE_RUNNING_TAG:-latest}
+    restart: always
+    build:
+      context: nginx/.
+      args:
+        - CORE_TAG=${CORE_TAG:?Missing or outdated .env file, see README.md for instructions}
+        - CORE_COMMIT=${CORE_COMMIT}
+    depends_on:
+      misp-core:
+        condition: service_healthy
+    ports:
+      - "${NGINX_HTTP_PORT:-80}:8080"
+      - "${NGINX_HTTPS_PORT:-443}:8443"
+    volumes:
+      - "./ssl:/etc/nginx/certs:ro"
+    tmpfs:
+      - /etc/nginx/conf.d:mode=0755,uid=101,gid=101
+      - /var/cache/nginx:mode=0755,uid=101,gid=101
+      - /tmp:mode=1777
+    user: nginx
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - "TZ=${TZ}"
+      - "BASE_URL=${BASE_URL:?The BASE_URL variable is now mandatory because the SSL logic is changed, see README.md for instructions.}"
+      - "DISABLE_IPV6=${DISABLE_IPV6}"
+      # NGINX settings
+      - "NGINX_X_FORWARDED_FOR=${NGINX_X_FORWARDED_FOR}"
+      - "NGINX_SET_REAL_IP_FROM=${NGINX_SET_REAL_IP_FROM}"
+      - "NGINX_CLIENT_MAX_BODY_SIZE=${NGINX_CLIENT_MAX_BODY_SIZE:-50M}"
+      - "FASTCGI_LISTEN=${FASTCGI_LISTEN:-misp-core:9002}"
+      - "FASTCGI_LISTEN_STATUS=${FASTCGI_LISTEN_STATUS:-misp-core:9003}"
+      - "FASTCGI_READ_TIMEOUT=${FASTCGI_READ_TIMEOUT:-300s}"
+      - "FASTCGI_SEND_TIMEOUT=${FASTCGI_SEND_TIMEOUT:-300s}"
+      - "FASTCGI_CONNECT_TIMEOUT=${FASTCGI_CONNECT_TIMEOUT:-300s}"
+      # security settings
+      - "NGINX_HSTS_MAX_AGE=${NGINX_HSTS_MAX_AGE}"
+      - "NGINX_X_FRAME_OPTIONS=${NGINX_X_FRAME_OPTIONS}"
+      - "NGINX_CONTENT_SECURITY_POLICY=${NGINX_CONTENT_SECURITY_POLICY}"
 
   misp-modules:
     image: ${REGISTRY_MIRROR_URL:-}ghcr.io/misp/misp-docker/misp-modules:${MODULES_RUNNING_TAG:-latest}
@@ -349,7 +402,6 @@ services:
       args:
         - MODULES_TAG=${MODULES_TAG:?Missing or outdated .env file, see README.md for instructions}
         - MODULES_COMMIT=${MODULES_COMMIT}
-        - MODULES_FLAVOR=${MODULES_FLAVOR:-standard}
     healthcheck:
       test: "/bin/bash -c '</dev/tcp/localhost/6666'"
       interval: 2s
@@ -363,7 +415,7 @@ services:
       - "./custom/expansion/:/custom/expansion/:Z"
       - "./custom/export_mod/:/custom/export_mod/:Z"
       - "./custom/import_mod/:/custom/import_mod/:Z"
-    environment:  
+    environment:
       - "TZ=${TZ:-UTC}"
 
   misp-guard:
@@ -383,6 +435,8 @@ services:
     environment:
       - "GUARD_PORT=${GUARD_PORT:-8888}"
       - "GUARD_ARGS=${GUARD_ARGS}"
+      - "GUARD_USER=${GUARD_USER}"
+      - "GUARD_PASSWORD=${GUARD_PASSWORD}"
       - "TZ=${TZ:-UTC}"
     volumes:
       - ./guard/config.json:/config.json:ro

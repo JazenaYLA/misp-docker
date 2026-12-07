@@ -8,6 +8,7 @@ sensitive_settings=(
     "Security.encryption_key"
     "GnuPG.password"
     "Security.salt"
+    "Proxy.password"
 )
 
 # Check whether passed env variables are defined
@@ -32,7 +33,7 @@ setting_is_set_alt() {
     local setting="$1"
     local config_json=$(echo '<?php require_once "/var/www/MISP/app/Config/config.php"; echo json_encode($config, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES); ?>'|/usr/bin/php)
     local db_settings_enabled=$(jq -e 'getpath(("MISP.system_setting_db" | split("."))) // false' <<< $config_json)
-    local setting_in_config_file=$(jq -e 'getpath(("'"$setting"'" | split("."))) != null' <<< $config_json) 
+    local setting_in_config_file=$(jq -e 'getpath(("'"$setting"'" | split("."))) != null' <<< $config_json)
     if $setting_in_config_file; then
         return 0
     elif $db_settings_enabled; then
@@ -70,7 +71,7 @@ enforce_env_settings() {
 
         if [[ "$blank_protection" != "true" || -n "$default_value" ]]; then
             echo "Enforcing $description setting '$setting' to env var or default value '$print_value'..."
-            sudo -u www-data /var/www/MISP/app/Console/cake Admin setSetting -q $command_args "$setting" "$default_value"
+            /var/www/MISP/app/Console/cake Admin setSetting -q $command_args "$setting" "$default_value"
         else
             echo "Not enforcing $description setting '$setting' as value is blank..."
         fi
@@ -89,7 +90,7 @@ set_safe_default() {
             print_value='<hidden>'
         fi
         echo "Updating unset $description setting '$setting' to '$print_value'..."
-        sudo -u www-data /var/www/MISP/app/Console/cake Admin setSetting -q $command_args "$setting" "$default_value"
+        /var/www/MISP/app/Console/cake Admin setSetting -q $command_args "$setting" "$default_value"
     fi
 }
 
@@ -109,4 +110,24 @@ init_settings() {
         local settings_json="$(cat $defaults)"
         set_default_settings "$settings_json" "$description"
     fi
+}
+
+# Resolve a PHP constant name (e.g. LDAP_OPT_X_TLS_ALLOW) to its integer value, so it can be written
+# as a number into config.php. Values that are already numeric are passed through unchanged.
+resolve_php_constant() {
+    local value="$1"
+
+    if [[ "$value" =~ ^-?[0-9]+$ ]]; then
+        echo "$value"
+        return 0
+    fi
+
+    local resolved
+    resolved=$(php -r 'echo defined($argv[1]) ? (int)constant($argv[1]) : "";' "$value")
+    if [ -z "$resolved" ]; then
+        echo "Unknown PHP constant: ${value}" >&2
+        return 1
+    fi
+
+    echo "$resolved"
 }

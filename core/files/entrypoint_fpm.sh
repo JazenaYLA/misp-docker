@@ -8,6 +8,40 @@ term_proc() {
 
 trap term_proc SIGTERM
 
+init_mysql() {
+    # Test when MySQL is ready....
+    # wait for Database come ready
+    isDBup () {
+        echo "SHOW STATUS" | $MYSQL_CMD 1>/dev/null
+        echo $?
+    }
+
+    isDBinitDone () {
+        # Table attributes has existed since at least v2.1
+        echo "DESCRIBE attributes" | $MYSQL_CMD 1>/dev/null
+        echo $?
+    }
+
+    RETRY=100
+    until [ $(isDBup) -eq 0 ] || [ $RETRY -le 0 ] ; do
+        echo "... waiting for database to come up"
+        sleep 5
+        RETRY=$(( RETRY - 1))
+    done
+    if [ $RETRY -le 0 ]; then
+        >&2 echo "... error: Could not connect to Database on $MYSQL_HOST:$MYSQL_PORT"
+        exit 1
+    fi
+
+    if [ $(isDBinitDone) -eq 0 ]; then
+        echo "... database has already been initialized"
+        export DB_ALREADY_INITIALISED=true
+    else
+        echo "... database has not been initialized, importing MySQL scheme..."
+        $MYSQL_CMD < /var/www/MISP/INSTALL/MYSQL.sql
+    fi
+}
+
 redirect_logs() {
     tail -F /var/www/MISP/app/tmp/logs/error.log > /dev/stdout 2>/dev/null &
 }
@@ -49,7 +83,7 @@ change_php_vars() {
         echo "Configure PHP | Setting 'date.timezone = ${TZ}'"
         sed -i "s|^;date.timezone =.*|date.timezone = ${TZ}|" "$FILE"
     done
-    
+
     for FILE in /etc/php/*/cli/php.ini
     do
         [[ -e $FILE ]] || break
@@ -60,6 +94,23 @@ change_php_vars() {
     for FILE in /etc/php/*/fpm/pool.d/www.conf
     do
         [[ -e $FILE ]] || break
+        # Master never runs as root anymore, so it can't setuid/setgid to a
+        # different identity (e.g. the packaged default "www-data") -
+        # user/group are only enforced when running as root anyway, php-fpm
+        # just uses its own identity otherwise. listen.owner/listen.group
+        # are a *separate* pair of directives (Debian's default pool ships
+        # all four hardcoded to www-data) that unconditionally chown() the
+        # unix socket if set at all, regardless of root - even pointing
+        # them at our own uid/gid isn't safe, since that still depends on
+        # the chown() call being treated as a same-owner no-op rather than
+        # actually requiring CAP_CHOWN. Comment all four out instead, so
+        # the socket is just left with the ownership it naturally gets
+        # from being created by us, and no chown() is attempted at all.
+        echo "Configure PHP | Disabling pool 'user'/'group'/'listen.owner'/'listen.group' directives"
+        sed -i -E "s/^user = .*/;&/" "$FILE"
+        sed -i -E "s/^group = .*/;&/" "$FILE"
+        sed -i -E "s/^listen\.owner = .*/;&/" "$FILE"
+        sed -i -E "s/^listen\.group = .*/;&/" "$FILE"
         echo "Configure PHP | Setting 'pm.max_children = ${PHP_FCGI_CHILDREN}'"
         sed -i -E "s/;?pm.max_children = .*/pm.max_children = ${PHP_FCGI_CHILDREN}/" "$FILE"
         echo "Configure PHP | Setting 'pm.start_servers = ${PHP_FCGI_START_SERVERS}'"
@@ -73,12 +124,17 @@ change_php_vars() {
         fi
         echo "Configure PHP | Setting 'pm.max_requests = ${PHP_FCGI_MAX_REQUESTS}'"
         sed -i -E "s/;?pm.max_requests = .*/pm.max_requests = ${PHP_FCGI_MAX_REQUESTS}/" "$FILE"
-        if [[ "$FASTCGI_STATUS_LISTEN" != "" ]]; then
-            echo "Configure PHP | Setting 'pm.status_path = /status'"
-            sed -i -E "s/;?pm.status_path = .*/pm.status_path = \/status/" "$FILE"
+        if [[ "$FASTCGI_LISTEN_STATUS" != "" ]]; then
+            echo "Configure PHP | Setting 'pm.status_path = /fpm-status'"
+            sed -i -E "s/;?pm.status_path = .*/pm.status_path = \/fpm-status/" "$FILE"
             if [[ -n "$PHP_LISTEN_FPM" ]]; then
-                echo "Configure PHP | Setting 'pm.status_listen' to [::]:9003"
-                sed -i -E "s/;?pm.status_listen = .*/pm.status_listen = [::]:9003/" "$FILE"
+                if [[ "$DISABLE_IPV6" = "true" ]]; then
+                    echo "Configure PHP | Setting 'pm.status_listen' to 0.0.0.0:9003"
+                    sed -i -E "s/;?pm.status_listen = .*/pm.status_listen = 0.0.0.0:9003/" "$FILE"
+                else
+                    echo "Configure PHP | Setting 'pm.status_listen' to [::]:9003"
+                    sed -i -E "s/;?pm.status_listen = .*/pm.status_listen = [::]:9003/" "$FILE"
+                fi
             else
                 echo "Configure PHP | Setting 'pm.status_listen = /run/php/php-fpm-status.sock'"
                 sed -i -E "s/;?pm.status_listen = .*/pm.status_listen = \/run\/php\/php-fpm-status.sock/" "$FILE"
@@ -107,10 +163,31 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
 
-echo "Configure PHP | Change PHP values ..." && change_php_vars
+echo "INIT | Loading environment and functions"
 
-echo "Configure PHP | Starting PHP FPM"
-/usr/local/sbin/php-fpm -R -F & master_pid=$!
+# Initialize MySQL
+echo "INIT | Initialize MySQL ..."
+init_mysql
+
+echo "INIT | Change PHP values ..."
+change_php_vars
+
+# Initialize MISP
+echo "INIT | Initialize MISP installation ..."
+/init_misp.sh
+
+# Run configure MISP script
+echo "INIT | Configure MISP installation ..."
+/configure_misp.sh
+
+# Run customization scripts
+if [[ -x /custom/files/customize_misp.sh ]]; then
+    echo "INIT | Customize MISP installation ..."
+    /custom/files/customize_misp.sh
+fi
+
+echo "MISP | Starting PHP FPM"
+/usr/local/sbin/php-fpm -F & master_pid=$!
 
 # Wait for it
 wait "$master_pid"
